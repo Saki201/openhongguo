@@ -1,0 +1,142 @@
+name: Build Flutter Natives
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GOMOBILE_VERSION: v0.0.0-20261011034528-197770444867
+
+jobs:
+  verify-go-and-flutter:
+    name: Verify Go & Flutter Plugin
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - run: test -z "$(gofmt -l $(git ls-files '*.go'))"
+      - run: go vet ./...
+      - run: go test ./...
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Analyze and test Flutter plugin
+        working-directory: bindings/flutter
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  build-android-windows:
+    name: Build Android & Windows Natives
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install mingw-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION golang.org/x/mobile/cmd/gobind@$GOMOBILE_VERSION
+          gomobile init
+      - name: Build Android core for Flutter
+        run: |
+          bindings/mobile/build.sh flutter
+          ls -la bindings/flutter/android/libs bindings/flutter/android/src/main/jniLibs
+      - name: Build Windows openhongguo.dll
+        working-directory: bindings/windowspoc
+        run: |
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=1 CC=x86_64-w64-mingw32-gcc \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o ../flutter/windows/openhongguo.dll .
+          rm -f ../flutter/windows/openhongguo.h
+          ls -lh ../flutter/windows/openhongguo.dll
+          x86_64-w64-mingw32-objdump -p ../flutter/windows/openhongguo.dll | grep -E "DLL Name:"
+      - name: Archive Android & Windows natives
+        run: |
+          tar -czf android-windows-natives.tar.gz \
+            bindings/flutter/android/libs/core.jar \
+            bindings/flutter/android/src/main/jniLibs \
+            bindings/flutter/windows/openhongguo.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-windows-natives
+          path: android-windows-natives.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  build-ios:
+    name: Build iOS Native xcframework
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION golang.org/x/mobile/cmd/gobind@$GOMOBILE_VERSION
+          gomobile init
+      - name: Build iOS xcframework for Flutter
+        run: |
+          mkdir -p bindings/mobile/build
+          (cd bindings/mobile/core && gomobile bind -target ios,iossimulator -iosversion 13 \
+            -trimpath -ldflags="-s -w" -o ../build/OpenhongguoCore.xcframework .)
+          rm -rf bindings/flutter/ios/OpenhongguoCore.xcframework
+          cp -R bindings/mobile/build/OpenhongguoCore.xcframework bindings/flutter/ios/
+          tar -czf ios-natives.tar.gz bindings/flutter/ios/OpenhongguoCore.xcframework
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-natives
+          path: ios-natives.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  commit-natives:
+    name: Commit Rebuilt Natives
+    needs: [verify-go-and-flutter, build-android-windows, build-ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-windows-natives
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-natives
+      - name: Unpack and commit natives
+        run: |
+          rm -rf bindings/flutter/android/libs/core.jar \
+                 bindings/flutter/android/src/main/jniLibs \
+                 bindings/flutter/ios/OpenhongguoCore.xcframework
+          tar -xzf android-windows-natives.tar.gz
+          tar -xzf ios-natives.tar.gz
+          rm -f android-windows-natives.tar.gz ios-natives.tar.gz
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bindings/flutter/android bindings/flutter/windows/openhongguo.dll bindings/flutter/ios/OpenhongguoCore.xcframework
+          git status --short
+          git commit -m "build(natives): 重编三端原生库（新增评论与回复接口）"
+          git push origin HEAD:main
